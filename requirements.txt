@@ -1,0 +1,4 @@
+flask
+qrcode
+python-dotenv
+psycopg[binary]
