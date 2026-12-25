@@ -10,7 +10,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 app = Flask(__name__)
 DB = os.getenv("DB_PATH", "panipuri_v2.db")
 UPI_ID = os.getenv("UPI_ID", "").strip()
-UPI_NAME = os.getenv("UPI_NAME", "Panipuri Shop")
+UPI_NAME = os.getenv("UPI_NAME", "Pani Theory")
 ADMIN = os.getenv("ADMIN_PASSWORD")
 IST = timezone(timedelta(hours=5, minutes=30))
 today = lambda: datetime.now(IST).strftime("%Y-%m-%d")
@@ -48,6 +48,27 @@ def q(sql, *a):
         return cur.fetchall() if cur.description else []
     finally: c.close()
 
+CATS = {"The Puri Classics": "Motherland OGs",
+        "The Stuffed Theory": "A fusion twist on the Classics",
+        "The Sweet Theory": "Sweet Little Indulgences",
+        "The Cooler Theory": "Sip into Refreshens"}
+P, T, W, C = CATS
+MENU = [
+    ("A1", P, "Pani Puri", 69, 1, "Crispy puris filled with flavourful potato masala and refreshing spiced water."),
+    ("A2", P, "Pani Puri (Mint, Meetha, Jeera, Amchur)", 69, 1, "One bite, four flavours, endless happiness."),
+    ("A3", P, "Dahi Puri", 99, 1, "Crisp puris topped with creamy curd, chutneys and crunchy sev."),
+    ("A4", P, "Sev Puri", 79, 1, "A crunchy street-style favourite layered with chutneys, potatoes and sev."),
+    ("B1", T, "Chick'n' Crunch Puri", 149, 1, "Crispy puris loaded with a savoury, spiced chicken filling."),
+    ("B2", T, "Paneer Gourmet Puri", 139, 1, "Golden puris stuffed with flavourful, seasoned paneer."),
+    ("B3", T, "Golden Corn Puri", 109, 1, "Crunchy puris filled with creamy, seasoned sweet corn."),
+    ("B4", T, "Cheese Burst Puri", 139, 1, "Crisp puris with a rich, gooey cheese-filled centre."),
+    ("C1", W, "Ferrero Blast", 189, 0, "Nutty, chocolatey and made for your sweetest cravings."),
+    ("C2", W, "Kinder Magic", 169, 1, "A creamy, milky chocolate indulgence wrapped in crisp puris."),
+    ("C3", W, "Dubai Crunch", 199, 1, "A golden crunchy delight with luscious pistachio and chocolate."),
+    ("C4", W, "Brownie Sundae", 159, 1, "Your favourite brownie sundae, now with a crispy little twist."),
+    ("S", C, "Buttermilk", 69, 1, "Fresh, creamy and refreshingly tangy with a hint of desi spice."),
+]
+
 def init():
     c = db()
     pk = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY"
@@ -63,12 +84,17 @@ def init():
         have = [r["name"] for r in c.execute("PRAGMA table_info(orders)").fetchall()]
         for col, kind in (("method", "TEXT"), ("printed", "INT DEFAULT 0")):
             if col not in have: c.execute(f"ALTER TABLE orders ADD COLUMN {col} {kind}")
-    if not c.execute("SELECT 1 FROM items").fetchone():
-        for row in [
-            ("Pani puri / பானி பூரி", 3000), ("Masala puri / மசாலா பூரி", 4000),
-            ("Dahi puri / தயிர் பூரி", 5000), ("Sev puri / சேவ் பூரி", 4500),
-            ("Bhel puri / பேல் பூரி", 4000)]:
-            c.execute("INSERT INTO items(name,price) VALUES(?,?)", row)
+    for col in ("code", "category", "description"):
+        if PG: c.execute(f"ALTER TABLE items ADD COLUMN IF NOT EXISTS {col} TEXT")
+        elif col not in [r["name"] for r in c.execute("PRAGMA table_info(items)").fetchall()]:
+            c.execute(f"ALTER TABLE items ADD COLUMN {col} TEXT")
+    c.lock()  # load the menu once, replacing the old sample items
+    if not c.execute("SELECT 1 FROM items WHERE code IS NOT NULL").fetchone():
+        c.execute("DELETE FROM items")
+        for code, cat, name, price, active, about in MENU:
+            c.execute("INSERT INTO items(code,category,name,price,active,description) VALUES(?,?,?,?,?,?)",
+                      (code, cat, name, price * 100, active, about))
+    c.execute("COMMIT")
     c.close()
 
 def upi(o):
@@ -92,7 +118,7 @@ def staff(f):
     return wrap
 
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-{% if refresh %}<meta http-equiv=refresh content={{refresh}}>{% endif %}<title>Panipuri</title>
+{% if refresh %}<meta http-equiv=refresh content={{refresh}}>{% endif %}<title>Pani Theory</title>
 <style>
 body{font:17px/1.5 system-ui,sans-serif;max-width:34rem;margin:auto;padding:1rem;background:#f1f7e8;color:#23160f}
 h1{color:#f1f7e8;background:#1f5c38;padding:1rem;border-radius:1.5rem 1.5rem .3rem .3rem}
@@ -108,11 +134,15 @@ def page(title, body, refresh=0, **k):
 
 @app.get("/")
 def menu():
-    return page("Order here", """<form method=post action=/order>
-{% for i in items %}<div class=row><label for=i{{i.id}}>{{i.name}}<br><b>₹{{'%.2f'%(i.price/100)}}</b></label>
-<input id=i{{i.id}} type=number name=q{{i.id}} min=0 max=20 value=0 inputmode=numeric></div>{% endfor %}
+    items = q("SELECT * FROM items WHERE active=1 ORDER BY id")
+    groups = [(c, t, [i for i in items if i["category"] == c]) for c, t in CATS.items()]
+    groups.append(("More", "", [i for i in items if i["category"] not in CATS]))
+    return page("Pani Theory", """<form method=post action=/order>
+{% for cat, tag, list in groups if list %}<h2>{{cat}}</h2><small>{{tag}}</small>
+{% for i in list %}<div class=row><label for=i{{i.id}} style=flex:1;min-width:12rem><b>{{i.name}}</b><br><small>{{i.description or ''}}</small><br><b>₹{{'%.0f'%(i.price/100) if i.price % 100 == 0 else '%.2f'%(i.price/100)}}</b></label>
+<input id=i{{i.id}} type=number name=q{{i.id}} min=0 max=20 value=0 inputmode=numeric></div>{% endfor %}{% endfor %}
 <p><select name=note><option>Medium</option><option>Spicy</option><option>Less spicy</option><option>Sweet</option></select>
-<button>Place order</button></p></form>""", items=q("SELECT * FROM items WHERE active=1"))
+<button>Place order</button></p></form>""", groups=groups)
 
 @app.post("/order")
 def order():
@@ -234,16 +264,19 @@ def admin():
     if request.method == "POST":
         f = request.form
         name, price = f.get("name", "").strip()[:60], round(f.get("price", 0, type=float) * 100)
+        cat, about = f.get("category", ""), f.get("description", "").strip()[:160]
         if name and 100 <= price <= 1000000:
-            if f.get("id"): q("UPDATE items SET name=?,price=?,active=? WHERE id=?", name, price, int("active" in f), int(f["id"]))
-            else: q("INSERT INTO items(name,price) VALUES(?,?)", name, price)
+            if f.get("id"): q("UPDATE items SET name=?,price=?,active=?,category=?,description=? WHERE id=?", name, price, int("active" in f), cat, about, int(f["id"]))
+            else: q("INSERT INTO items(name,price,category,description) VALUES(?,?,?,?)", name, price, cat, about)
         return redirect("/admin")
     s = q("SELECT COUNT(*) n, COALESCE(SUM(total),0) t FROM orders WHERE day=? AND status IN('new','ready','served')", today())[0]
     return page("Admin", """<p>Today: {{s.n}} orders, ₹{{'%.2f'%(s.t/100)}}</p><p><a href=/kitchen>Counter and kitchen</a> <a href=/qr>Shop QR code</a> <a href=/history>Sales history</a></p>
 {% for i in items %}<form method=post class=row><input type=hidden name=id value={{i.id}}><input name=name value="{{i.name}}">
+<select name=category>{% for c in cats %}<option {{'selected' if c == i.category}}>{{c}}</option>{% endfor %}</select>
+<input name=description value="{{i.description or ''}}" placeholder=Description style=flex:1>
 <input type=number step=0.01 name=price value={{i.price/100}}><label><input type=checkbox name=active {{'checked' if i.active}}> In stock</label><button>Save</button></form>{% endfor %}
-<form method=post class=row><input name=name placeholder="New item" required><input type=number step=0.01 name=price placeholder=₹ required><button>Add item</button></form>""",
-                s=s, items=q("SELECT * FROM items"))
+<form method=post class=row><input name=name placeholder="New item" required><select name=category>{% for c in cats %}<option>{{c}}</option>{% endfor %}</select><input name=description placeholder=Description><input type=number step=0.01 name=price placeholder=₹ required><button>Add item</button></form>""",
+                s=s, cats=list(CATS), items=q("SELECT * FROM items ORDER BY code IS NULL, code, id"))
 
 @app.get("/history")
 @staff
