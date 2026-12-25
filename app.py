@@ -237,6 +237,7 @@ PANES = """{% macro item(l) %}<br>{{l.qty}} × {{l.name}}{% if l.extra %} <b>(ad
 <section><h2>Kitchen</h2>
 {% for o,ls in kot %}<div class=row><div><b>Token {{o.token}}</b> ({{o.note}})
 {% for l in ls %}{{item(l)}}{% endfor %}</div>
+{% if not o.printed %}<a href=/orders/{{o.id}}/edit><button>Edit order</button></a>{% endif %}
 <a href=/kot/{{o.id}} target=_blank><button>{{'Reprint KOT' if o.printed else 'Print KOT'}}</button></a></div>
 {% else %}<p>New orders appear here.</p>{% endfor %}</section>"""
 
@@ -267,6 +268,66 @@ def decide(oid):
             left = c.execute("SELECT COUNT(*) AS n FROM lines WHERE order_id=? AND printed=0", (oid,)).fetchone()["n"]
             c.execute("UPDATE orders SET total=?, printed=? WHERE id=?", (paid, int(not left), oid))
     c.execute("COMMIT"); c.close()
+    return redirect("/kitchen")
+
+@app.route("/orders/<int:oid>/edit", methods=["GET", "POST"])
+@staff
+def edit(oid):
+    """Staff change the items of a token that have not been printed yet."""
+    back = "<p><a href=/kitchen>Back to kitchen</a></p>"
+    c = db()
+    try:
+        c.lock()  # nobody can add or print while we save
+        o = c.execute("SELECT * FROM orders WHERE id=? AND status IN('new','ready','served')", (oid,)).fetchone()
+        ls = c.execute("SELECT * FROM lines WHERE order_id=? AND printed=0", (oid,)).fetchall() if o else []
+        if not ls:
+            c.execute("ROLLBACK")
+            return page("Cannot edit", "<p>This order is already printed or closed.</p>" + back)
+        old = {}  # (name, price) -> quantities waiting to be printed
+        for l in ls:
+            g = old.setdefault((l["name"], l["price"]), {"qty": 0, "paid": 0, "extra": l["extra"], "note": l["note"]})
+            g["qty"] += l["qty"]
+            if l["paid"]: g["paid"] += l["qty"]
+        choices = list(old)
+        for i in c.execute("SELECT * FROM items WHERE active=1 ORDER BY code, id").fetchall():
+            if i["name"] not in [n for n, _ in choices]: choices.append((i["name"], i["price"]))
+        seen = f"{o['total']}|" + repr(sorted((k, g["qty"], g["paid"]) for k, g in old.items()))
+        stale = request.method == "POST" and request.form.get("seen") != seen
+        if request.method == "GET" or stale:
+            c.execute("ROLLBACK")
+            rows = [(f"q{p}:{n}", n, p, old[(n, p)]["qty"] if (n, p) in old else 0) for n, p in choices]
+            return page("Edit order", """<h2>Edit token {{o.token}}</h2>
+{% if stale %}<p><b>This order changed while you were editing. Please check it again.</b></p>{% endif %}
+<p>Set a quantity to 0 to remove the item.</p><form method=post><input type=hidden name=seen value="{{seen}}">
+{% for key,name,price,qty in rows %}<div class=row><label style=flex:1>{{name}} <small>₹{{'%.2f'%(price/100)}}</small></label>
+<input type=number name="{{key}}" value={{qty}} min=0 max=99 style=width:5rem></div>{% endfor %}
+<button>Save changes</button></form>""" + back, o=o, rows=rows, seen=seen, stale=stale)
+
+        new_total, refund = o["total"], 0
+        c.execute("DELETE FROM lines WHERE order_id=? AND printed=0", (oid,))
+        printed = c.execute("SELECT COUNT(*) AS n FROM lines WHERE order_id=?", (oid,)).fetchone()["n"]
+        left = 0
+        for name, price in choices:
+            g = old.get((name, price), {"qty": 0, "paid": 0, "extra": int(bool(printed)), "note": None})
+            n = max(0, min(99, request.form.get(f"q{price}:{name}", g["qty"], type=int)))
+            paid = min(n, g["paid"])
+            new_total += (n - g["qty"]) * price
+            refund += (g["paid"] - paid) * price
+            for qty, is_paid in ((paid, 1), (n - paid, 0)):
+                if qty:
+                    left += 1
+                    c.execute("INSERT INTO lines(order_id,name,price,qty,extra,note,paid) VALUES(?,?,?,?,?,?,?)",
+                              (oid, name, price, qty, g["extra"], g["note"], is_paid))
+        from_cash = min(refund, o["cash"])
+        cash, upi = o["cash"] - from_cash, o["upi"] - (refund - from_cash)
+        method = "Cash + UPI" if cash and upi else "Cash" if cash else "UPI" if upi else None
+        status = o["status"] if left or printed else "rejected"
+        c.execute("UPDATE orders SET total=?, cash=?, upi=?, method=?, status=?, printed=? WHERE id=?",
+                  (new_total, cash, upi, method, status, int(not left), oid))
+        c.execute("COMMIT")
+    finally: c.close()
+    if refund:
+        return page("Return money", "<h2>Return ₹{{'%.2f'%(r/100)}} to token {{t}}</h2>" + back, r=refund, t=o["token"])
     return redirect("/kitchen")
 
 @app.get("/kitchen")
