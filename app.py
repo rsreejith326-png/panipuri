@@ -60,10 +60,10 @@ MENU = [
     ("B3", T, "Golden Corn Puri", 109, 1, "Crunchy puris filled with creamy, seasoned sweet corn."),
     ("B4", T, "Cheese Burst Puri", 139, 1, "Crisp puris with a rich, gooey cheese-filled centre."),
     ("C1", W, "Ferrero Blast", 189, 0, "Nutty, chocolatey and made for your sweetest cravings."),
-    ("C2", W, "Kinder Magic", 169, 1, "A creamy, milky chocolate indulgence wrapped in crisp puris."),
+    ("C2", W, "Kinder Magic", 169, 0, "A creamy, milky chocolate indulgence wrapped in crisp puris."),
     ("C3", W, "Dubai Crunch", 199, 1, "A golden crunchy delight with luscious pistachio and chocolate."),
     ("C4", W, "Brownie Sundae", 159, 1, "Your favourite brownie sundae, now with a crispy little twist."),
-    ("S", C, "Buttermilk", 69, 1, "Fresh, creamy and refreshingly tangy with a hint of desi spice."),
+    ("S", C, "Buttermilk", 69, 0, "Fresh, creamy and refreshingly tangy with a hint of desi spice."),
 ]
 
 def init():
@@ -137,9 +137,10 @@ def menu():
 {% for cat, tag, list in groups if list %}<h2>{{cat}}</h2><small>{{tag}}</small>
 {% for i in list %}<div class=row><label for=i{{i.id}} style=flex:1;min-width:12rem><b>{{i.name}}</b><br><small>{{i.description or ''}}</small><br><b>₹{{'%.0f'%(i.price/100) if i.price % 100 == 0 else '%.2f'%(i.price/100)}}</b></label>
 <div class=qty><button type=button data-step=-1 aria-label="Less {{i.name}}">−</button><input id=i{{i.id}} name=q{{i.id}} value=0 readonly><button type=button data-step=1 aria-label="More {{i.name}}">+</button></div></div>{% endfor %}{% endfor %}
-<p><select name=note><option>Medium</option><option>Spicy</option><option>Less spicy</option><option>Sweet</option></select>
+<p class=order><select name=note aria-label=Taste><option>Medium</option><option>Spicy</option><option>Less spicy</option><option>Sweet</option></select>
 <button>Place order</button></p></form>
-<style>.qty{display:flex;align-items:center;gap:.3rem}.qty button{width:2.8rem;height:2.8rem;padding:0;font-size:1.5rem;touch-action:manipulation}
+<style>.order{position:sticky;bottom:0;display:flex;gap:.6rem;margin:0;padding:.8rem 0 calc(.8rem + env(safe-area-inset-bottom));background:#f1f7e8;border-top:2px solid #1f5c38}.order button{flex:1}
+.qty{display:flex;align-items:center;gap:.3rem}.qty button{width:2.8rem;height:2.8rem;padding:0;font-size:1.5rem;touch-action:manipulation}
 .qty input{width:2.8rem;text-align:center;border:0;background:transparent;padding:0;font-weight:700}</style>
 <script>
 document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => {
