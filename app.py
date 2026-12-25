@@ -143,6 +143,8 @@ def menu():
 .qty{display:flex;align-items:center;gap:.3rem}.qty button{width:2.8rem;height:2.8rem;padding:0;font-size:1.5rem;touch-action:manipulation}
 .qty input{width:2.8rem;text-align:center;border:0;background:transparent;padding:0;font-weight:700}</style>
 <script>
+// coming back after an order: start again from zero
+addEventListener('pageshow', () => document.querySelector('form').reset());
 document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => {
   const box = b.parentNode.querySelector('input');
   box.value = Math.min(20, Math.max(0, Number(box.value) + Number(b.dataset.step)));
