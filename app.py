@@ -86,6 +86,19 @@ def init():
         elif col not in [r["name"] for r in c.execute("PRAGMA table_info(items)").fetchall()]:
             c.execute(f"ALTER TABLE items ADD COLUMN {col} TEXT")
     c.lock()  # load the menu once, replacing the old sample items
+    def columns(t):
+        if PG: return [r["column_name"] for r in c.execute("SELECT column_name FROM information_schema.columns "
+                       "WHERE table_schema=current_schema() AND table_name=?", (t,)).fetchall()]
+        return [r["name"] for r in c.execute(f"PRAGMA table_info({t})").fetchall()]
+    if "cash" not in columns("orders"):  # upgrade once so that items can be added to a token
+        for col in ("cash", "upi"):
+            c.execute(f"ALTER TABLE orders ADD COLUMN {col} INT DEFAULT 0")
+        for col in ("extra INT DEFAULT 0", "paid INT DEFAULT 0", "printed INT DEFAULT 0", "note TEXT"):
+            c.execute("ALTER TABLE lines ADD COLUMN " + col)
+        c.execute("UPDATE orders SET cash=total WHERE method='Cash'")
+        c.execute("UPDATE orders SET upi=total WHERE method='UPI'")
+        c.execute("UPDATE lines SET paid=1 WHERE order_id IN (SELECT id FROM orders WHERE method IS NOT NULL)")
+        c.execute("UPDATE lines SET printed=1 WHERE order_id IN (SELECT id FROM orders WHERE printed=1)")
     if not c.execute("SELECT 1 FROM items WHERE code IS NOT NULL").fetchone():
         c.execute("DELETE FROM items")
         for code, cat, name, price, active, about in MENU:
@@ -133,12 +146,17 @@ def menu():
     items = q("SELECT * FROM items WHERE active=1 ORDER BY id")
     groups = [(c, t, [i for i in items if i["category"] == c]) for c, t in CATS.items()]
     groups.append(("More", "", [i for i in items if i["category"] not in CATS]))
-    return page("Order here", """<form method=post action=/order>
+    add = None
+    if request.args.get("add"):
+        add = get(request.args["add"])
+        if not can_add(add): return redirect(f"/o/{add['key']}")
+    return page(f"Add to token {add['token']}" if add else "Order here", """<form method=post action=/order>
+{% if add %}<input type=hidden name=add value="{{add.key}}"><p><a href="/o/{{add.key}}">Back to my token</a></p>{% endif %}
 {% for cat, tag, list in groups if list %}<h2>{{cat}}</h2><small>{{tag}}</small>
 {% for i in list %}<div class=row><label for=i{{i.id}} style=flex:1;min-width:12rem><b>{{i.name}}</b><br><small>{{i.description or ''}}</small><br><b>₹{{'%.0f'%(i.price/100) if i.price % 100 == 0 else '%.2f'%(i.price/100)}}</b></label>
 <div class=qty><button type=button data-step=-1 aria-label="Less {{i.name}}">−</button><input id=i{{i.id}} name=q{{i.id}} value=0 readonly><button type=button data-step=1 aria-label="More {{i.name}}">+</button></div></div>{% endfor %}{% endfor %}
 <p class=order><select name=note aria-label=Taste><option>Medium</option><option>Spicy</option><option>Less spicy</option><option>Sweet</option></select>
-<button>Place order</button></p></form>
+<button>{{'Add to token %s'|format(add.token) if add else 'Place order'}}</button></p></form>
 <style>.order{position:sticky;bottom:0;display:flex;gap:.6rem;margin:0;padding:.8rem 0 calc(.8rem + env(safe-area-inset-bottom));background:#f1f7e8;border-top:2px solid #1f5c38}.order button{flex:1}
 .qty{display:flex;align-items:center;gap:.3rem}.qty button{width:2.8rem;height:2.8rem;padding:0;font-size:1.5rem;touch-action:manipulation}
 .qty input{width:2.8rem;text-align:center;border:0;background:transparent;padding:0;font-weight:700}</style>
@@ -149,7 +167,10 @@ document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => {
   const box = b.parentNode.querySelector('input');
   box.value = Math.min(20, Math.max(0, Number(box.value) + Number(b.dataset.step)));
 });
-</script>""", groups=groups)
+</script>""", groups=groups, add=add)
+
+def can_add(o):
+    return o["status"] == "new" and o["day"] == today()
 
 @app.post("/order")
 def order():
@@ -157,16 +178,29 @@ def order():
     for i in q("SELECT * FROM items WHERE active=1"):
         n = request.form.get(f"q{i['id']}", 0, type=int)
         if 0 < n <= 20: lines.append((i["name"], i["price"], n))
-    if not lines: return redirect("/")
-    total, key, d = sum(p*n for _, p, n in lines), secrets.token_urlsafe(16), today()
+    add = request.form.get("add", "")
+    if not lines: return redirect(f"/?add={add}" if add else "/")
+    total, note = sum(p*n for _, p, n in lines), request.form.get("note", "")[:30]
     c = db()
-    c.lock()  # no two orders can get the same token
-    n = c.execute("SELECT COALESCE(MAX(token),0)+1 AS n FROM orders WHERE day=?", (d,)).fetchone()["n"]
-    oid = c.execute("INSERT INTO orders(key,total,note,day,status,token) VALUES(?,?,?,?,'new',?) RETURNING id",
-                    (key, total, request.form.get("note", "")[:30], d, n)).fetchone()["id"]
-    for l in lines:
-        c.execute("INSERT INTO lines VALUES(?,?,?,?)", (oid, *l))
-    c.execute("COMMIT"); c.close()
+    try:
+        c.lock()  # no two orders can get the same token
+        if add:
+            o = c.execute("SELECT * FROM orders WHERE key=?", (add,)).fetchone()
+            if not o or not can_add(o):
+                c.execute("ROLLBACK")
+                return page("Items not added", "<p>This token is closed. Please speak to the staff at the counter.</p><p><a href=/>Start a new order</a></p>")
+            oid, key = o["id"], o["key"]
+            c.execute("UPDATE orders SET total=total+?, printed=0 WHERE id=?", (total, oid))
+        else:
+            key, d = secrets.token_urlsafe(16), today()
+            n = c.execute("SELECT COALESCE(MAX(token),0)+1 AS n FROM orders WHERE day=?", (d,)).fetchone()["n"]
+            oid = c.execute("INSERT INTO orders(key,total,note,day,status,token) VALUES(?,?,?,?,'new',?) RETURNING id",
+                            (key, total, note, d, n)).fetchone()["id"]
+        for l in lines:
+            c.execute("INSERT INTO lines(order_id,name,price,qty,extra,note) VALUES(?,?,?,?,?,?)",
+                      (oid, *l, int(bool(add)), note if add else None))
+        c.execute("COMMIT")
+    finally: c.close()
     return redirect(f"/o/{key}")
 
 def get(key):
@@ -179,25 +213,30 @@ def status(key):
     if o["status"] in ("pending", "rejected"):
         return page("Order not confirmed", "<p>Please speak to the staff at the counter.</p><p><a href=/>Order again</a></p>")
     text = {"new": "Being prepared. Say your token at the counter", "ready": "Ready. Say your token at the counter", "served": "Served. Enjoy!"}
-    return page("Your token", "<div class=token>{{o.token}}</div><p>{{msg}}</p><p>Total ₹{{'%.2f'%(o.total/100)}}, pay at the counter.</p><p>{{o.day}}. Keep this page open.</p>",
-                0, o=o, msg=text[o["status"]])
+    return page("Your token", """<div class=token>{{o.token}}</div><p>{{msg}}</p>
+{% for l in ls %}<div class=row><span>{{l.qty}} × {{l.name}}{% if l.extra %} <small>(added)</small>{% endif %}</span><span>₹{{'%.2f'%(l.qty*l.price/100)}}</span></div>{% endfor %}
+<p><b>Total ₹{{'%.2f'%(o.total/100)}}</b>{% if paid and due %}, paid ₹{{'%.2f'%(paid/100)}}{% endif %}<br>{% if due %}Pay ₹{{'%.2f'%(due/100)}} at the counter.{% else %}Paid.{% endif %}</p>
+{% if add %}<p><a href="/?add={{o.key}}"><button type=button style=width:100%>Add more items</button></a></p>{% endif %}
+<p>{{o.day}}. Keep this page open.</p>""", 0, o=o, msg=text[o["status"]], add=can_add(o),
+                ls=q("SELECT * FROM lines WHERE order_id=?", o["id"]), paid=o["cash"] + o["upi"], due=o["total"] - o["cash"] - o["upi"])
 
 KOT = """<!doctype html><meta charset=utf-8><title>KOT {{o.token}}</title>
 <style>@page{margin:0}body{width:48mm;margin:0;padding:2mm;font:13px monospace;color:#000}
 h1{font-size:42px;margin:4px 0;text-align:center}p{margin:4px 0;text-align:center}
 div{display:flex;gap:6px;border-top:1px dashed #000;padding:4px 0}@media print{button{display:none}}</style>
-<p>KITCHEN ORDER</p><h1>{{o.token}}</h1><p>{{o.day}} · {{now}}<br>{{o.note}}</p>
-{% for l in ls %}<div><b>{{l.qty}} ×</b><span>{{l.name}}</span></div>{% endfor %}
+<p>{{heading}}</p><h1>{{o.token}}</h1><p>{{o.day}} · {{now}}<br>{{o.note}}</p>
+{% for l in ls %}<div><b>{{l.qty}} ×</b><span>{{l.name}}{% if l.note %} ({{l.note}}){% endif %}</span></div>{% endfor %}
 <button onclick=print()>Print</button><script>onload=()=>print()</script>"""
 
-PANES = """<section><h2>To collect payment ({{pending|length}})</h2>
-{% for o,ls in pending %}<div class=row data-id={{o.id}}><div><b>Token {{o.token}}</b>: ₹{{'%.2f'%(o.total/100)}} ({{o.note}})
-{% for l in ls %}<br>{{l.qty}} × {{l.name}}{% endfor %}</div><form method=post action=/orders/{{o.id}}>
-<button name=do value=Cash>Cash received</button> <button name=do value=UPI>UPI received</button> <button name=do value=reject>Cancel order</button></form></div>
+PANES = """{% macro item(l) %}<br>{{l.qty}} × {{l.name}}{% if l.extra %} <b>(added{% if l.note %}, {{l.note}}{% endif %})</b>{% endif %}{% endmacro %}
+<section><h2>To collect payment ({{pending|length}})</h2>
+{% for o,ls in pending %}{% set paid = o.cash + o.upi %}<div class=row data-id={{o.id}}-{{o.total}}><div><b>Token {{o.token}}</b>: ₹{{'%.2f'%((o.total-paid)/100)}}{% if paid %} more (added items){% endif %} ({{o.note}})
+{% for l in ls if not l.paid %}{{item(l)}}{% endfor %}</div><form method=post action=/orders/{{o.id}}><input type=hidden name=total value={{o.total}}>
+<button name=do value=Cash>Cash received</button> <button name=do value=UPI>UPI received</button> <button name=do value=reject>{{'Cancel added items' if paid else 'Cancel order'}}</button></form></div>
 {% else %}<p>Nothing to collect.</p>{% endfor %}</section>
 <section><h2>Kitchen</h2>
 {% for o,ls in kot %}<div class=row><div><b>Token {{o.token}}</b> ({{o.note}})
-{% for l in ls %}<br>{{l.qty}} × {{l.name}}{% endfor %}</div>
+{% for l in ls %}{{item(l)}}{% endfor %}</div>
 <a href=/kot/{{o.id}} target=_blank><button>{{'Reprint KOT' if o.printed else 'Print KOT'}}</button></a></div>
 {% else %}<p>New orders appear here.</p>{% endfor %}</section>"""
 
@@ -212,10 +251,21 @@ def decide(oid):
     c = db()
     c.lock()
     do = request.form.get("do")
-    if do in ("Cash", "UPI"):
-        c.execute("UPDATE orders SET method=? WHERE id=? AND status='new' AND method IS NULL", (do, oid))
-    elif do == "reject":
-        c.execute("UPDATE orders SET status='rejected' WHERE id=? AND status='new' AND method IS NULL", (oid,))
+    o = c.execute("SELECT * FROM orders WHERE id=? AND status='new'", (oid,)).fetchone()
+    # ignore the click if items were added after the amount was shown on screen
+    if o and request.form.get("total", type=int) == o["total"] and o["total"] > o["cash"] + o["upi"]:
+        paid = o["cash"] + o["upi"]
+        if do in ("Cash", "UPI"):
+            method = do if not paid or o["method"] == do else "Cash + UPI"
+            col = "cash" if do == "Cash" else "upi"
+            c.execute(f"UPDATE orders SET {col}={col}+?, method=? WHERE id=?", (o["total"] - paid, method, oid))
+            c.execute("UPDATE lines SET paid=1 WHERE order_id=?", (oid,))
+        elif do == "reject" and not paid:
+            c.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,))
+        elif do == "reject":
+            c.execute("DELETE FROM lines WHERE order_id=? AND paid=0", (oid,))
+            left = c.execute("SELECT COUNT(*) AS n FROM lines WHERE order_id=? AND printed=0", (oid,)).fetchone()["n"]
+            c.execute("UPDATE orders SET total=?, printed=? WHERE id=?", (paid, int(not left), oid))
     c.execute("COMMIT"); c.close()
     return redirect("/kitchen")
 
@@ -225,7 +275,7 @@ def kitchen():
     def load(where, order):
         rows = q(f"SELECT * FROM orders WHERE day=? AND {where} ORDER BY {order}", today())
         return [(o, q("SELECT * FROM lines WHERE order_id=?", o["id"])) for o in rows]
-    data = dict(pending=load("status='new' AND method IS NULL", "token"), kot=load("status IN('new','ready','served')", "printed, token"))
+    data = dict(pending=load("status='new' AND total > cash + upi", "token"), kot=load("status IN('new','ready','served')", "printed, token"))
     if "part" in request.args: return render_template_string(PANES, **data)
     return page("Counter and kitchen", """<style>body{max-width:75rem}#panes{display:grid;grid-template-columns:1fr 1fr;gap:2rem}
 @media(max-width:700px){ #panes{grid-template-columns:1fr} }</style>
@@ -245,7 +295,7 @@ async function load() {
 }
 panes.addEventListener('submit', async ev => {  // no page reload, so alerts stay on
   ev.preventDefault();
-  await fetch(ev.target.action, {method: 'POST', body: new URLSearchParams({do: ev.submitter.value})});
+  await fetch(ev.target.action, {method: 'POST', body: new URLSearchParams([...new FormData(ev.target), ['do', ev.submitter.value]])});
   load();
 });
 (async function poll() { try { await load(); } catch (e) {} setTimeout(poll, 4000); })();
@@ -254,10 +304,20 @@ panes.addEventListener('submit', async ev => {  // no page reload, so alerts sta
 @app.get("/kot/<int:oid>")
 @staff
 def kot(oid):
-    r = q("SELECT * FROM orders WHERE id=? AND token IS NOT NULL", oid)
-    if not r: abort(404)
-    q("UPDATE orders SET printed=1 WHERE id=?", oid)
-    return render_template_string(KOT, o=r[0], ls=q("SELECT * FROM lines WHERE order_id=?", oid),
+    c = db()
+    try:
+        c.lock()  # an item added while printing must not be marked as printed
+        o = c.execute("SELECT * FROM orders WHERE id=? AND token IS NOT NULL", (oid,)).fetchone()
+        if not o:
+            c.execute("ROLLBACK"); abort(404)
+        ls = c.execute("SELECT * FROM lines WHERE order_id=?", (oid,)).fetchall()
+        new = [l for l in ls if not l["printed"]]
+        heading = "REPRINT" if not new else "ADD-ON ORDER" if all(l["extra"] for l in new) else "KITCHEN ORDER"
+        c.execute("UPDATE orders SET printed=1 WHERE id=?", (oid,))
+        c.execute("UPDATE lines SET printed=1 WHERE order_id=?", (oid,))
+        c.execute("COMMIT")
+    finally: c.close()
+    return render_template_string(KOT, o=o, ls=new or ls, heading=heading,
                                   now=datetime.now(IST).strftime("%I:%M %p"))
 
 @app.route("/admin", methods=["GET", "POST"])
@@ -288,7 +348,8 @@ def history():
     day = request.args.get("day") or (days[0]["day"] if days else today())
     rows = q(f"""SELECT o.token, o.total, o.method, GROUP_CONCAT(l.qty || ' × ' || l.name, ', ') items
         FROM orders o JOIN lines l ON l.order_id=o.id WHERE o.day=? AND o.{sold} GROUP BY o.id ORDER BY o.token""", day)
-    by = q(f"SELECT COALESCE(method,'Not recorded') m, COUNT(*) n, SUM(total) t FROM orders WHERE day=? AND {sold} GROUP BY m", day)
+    by = [r for m, amount in (("Cash", "cash"), ("UPI", "upi"), ("Not recorded", "total - cash - upi"))
+          for r in q(f"SELECT '{m}' m, COUNT(*) n, SUM({amount}) t FROM orders WHERE day=? AND {sold} AND {amount} > 0", day) if r["n"]]
     return page("Sales history", """<p><a href=/admin>Back to admin</a></p>
 {% for d in days %}<div class=row><a href="?day={{d.day}}">{{d.day}}</a><span>{{d.n}} orders</span><b>₹{{'%.2f'%(d.t/100)}}</b></div>
 {% else %}<p>No sales yet. Confirmed orders appear here.</p>{% endfor %}
